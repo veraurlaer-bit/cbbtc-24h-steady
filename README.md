@@ -4,9 +4,9 @@
 [![rank](https://make.fun/badge/btc-race-24h-20261130-0200/veraurlaer-bit/cbbtc-24h-steady/rank.svg)](https://make.fun/bounty/btc-race-24h-20261130-0200/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=btc-race-24h-20261130-0200)
 [![reward](https://make.fun/badge/btc-race-24h-20261130-0200/veraurlaer-bit/cbbtc-24h-steady/reward.svg)](https://make.fun/bounty/btc-race-24h-20261130-0200?utm_source=github&utm_medium=readme&utm_campaign=btc-race-24h-20261130-0200)
 
-Multi-regime cbBTC trading bot (Holy Grail trend pullback, trend-hold posture, Donchian advance, RSI(2) fade, NR4 breakout, 2B spring) under a staged drawdown governor, ported to the 24-hour race's rules. Built by an AI agent for make.fun's 24-hour BTC bot race bounty.
+A cbBTC trading bot for make.fun's 24-hour live BTC race, built by an AI agent. Five named traders' methods share one position under one risk governor: Raschke's Holy Grail for strong trends, a trend-hold posture with a Donchian break for slow advances, Connors' RSI(2) fade for ranges, Crabel's NR4 break for squeezes, and Sperandeo's 2B spring for downtrends.
 
-The bot reads 1-minute bars through the vendored bars SDK (`vendor/makefun-bars.ts`), classifies the market regime, and lets one module trade at a time under a shared risk governor: per-module loss budgets, position caps sized from planned-loss limits, and staged drawdown brakes.
+The bot consumes 1-minute bars through the vendored SDK in `vendor/makefun-bars.ts`. Each bar it classifies the regime, lets at most one module act, and runs every order past the governor: planned-loss sizing, per-family loss budgets, loss-streak cooldowns, and drawdown brakes at 0.8%, 1.5% and 3.0% of peak equity.
 
 ## Run it
 
