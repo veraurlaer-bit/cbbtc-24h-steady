@@ -1,804 +1,819 @@
-// cbBTC 24-hour race bot, steady build: the multi-regime book of
-// named traders' methods under one risk governor, ported from the
-// 4-hour race entry (v9.7) to this race's rules.
+// cbBTC bot for the 24-hour live race on make.fun.
 //
-// What changed for the 24-hour race, and why:
-// - The qualification bar here is a single trade (not 20), so the
-//   quota rotation is gone entirely: it existed only to farm the
-//   4-hour race's trade count and its churn was pure cost.
-// - The harness minimum notional here is $1 (not $100), so partial
-//   exits work at any size; the trend posture's 80% trim no longer
-//   needs the empty-the-position fallback for small remainders.
-// - Everything else is the proven v9.7 book, unchanged: the same
-//   modules, the same balanced governor, the same sizing. The dev
-//   window here is a different frozen 24 hours, and the unmodified
-//   book graded +$3.39 on it; this port removes only the machinery
-//   this race's rules made useless.
+// Design: five named traders' methods, one per market regime,
+// sharing a single position and a single risk governor. The book
+// is a port of the 4-hour race entry to this race's rule sheet:
+// the entry bar here is one filled trade (not twenty), so the
+// trade-count rotation the 4-hour rules forced on us is deleted
+// outright, and the $1 minimum notional lets partial exits run
+// at any size instead of only when they empty the position.
 //
-// The modules (each market state has its own, per the user's
-// direction to copy real traders' methods):
-// - Strong trend (ADX(5m) >= 25): Linda Raschke's Holy Grail - buy
-//   the first pullback to the 20-EMA(5m), trigger on a break of the
-//   pullback bar's high, stop below its low.
-// - Slow grind up (price above EMA120, no strong ADX): the v7
-//   trend-hold posture (EMA120 gate with 0.3% hysteresis, tranches),
-//   plus a Donchian channel-break entry for the orderly advance
-//   that never pulls back.
-// - Range / chop (ADX(5m) < 20): Larry Connors' RSI(2) band fade -
-//   buy RSI(2) < 10 at the lower Bollinger band, exit at SMA10 or
-//   RSI(2) > 70; invalidated if ADX rises through 25 or the range
-//   is a falling channel.
-// - Squeeze: Toby Crabel's NR4 breakout - narrowest bar of the
-//   last four inside a compressed range, break of its high enters,
-//   target 2.5x the squeeze range (min 45 bps), 6-bar time stop.
-//   (Crabel's volume condition cannot be checked: no volume feed.)
-// - Downtrend (long-only, so mostly cash): Victor Sperandeo's 2B
-//   spring - a bar that sweeps a 30-bar low on a wide range with a
-//   long lower wick and closes back above the prior low buys small;
-//   +0.55% target, 6-bar time stop; suspended while downside bars
-//   are expanding (a crash is not a spring).
+// Who trades, and when:
+// - Linda Raschke's Holy Grail, in a confirmed strong trend: the
+//   first pullback that touches the 20-period EMA of the 5-minute
+//   series arms a trigger; a break of that bar's high buys, with
+//   the stop under its low.
+// - A plain trend-hold posture for the slow grind upward: while
+//   price holds above the 120-period EMA (with a 0.3% exit band),
+//   build toward a $300 cap in $125 tranches and keep holding.
+// - A Donchian break for the advance that never pulls back: a
+//   close through the prior 20-bar high while the posture is on.
+// - Larry Connors' RSI(2) fade in a sideways market: buy an
+//   RSI(2) under 10 stretched below the lower Bollinger band,
+//   but only when the run back to the 10-period mean is worth
+//   more than twice the round-trip cost, and never inside a
+//   falling channel.
+// - Toby Crabel's NR4 break: the narrowest bar of four inside a
+//   compressed range, bought on a break of its high, aimed at
+//   two and a half times the squeeze range.
+// - Victor Sperandeo's 2B spring in a downtrend: a wide bar that
+//   sweeps the 30-bar low on a long lower wick and closes back
+//   above it buys small, into a quick +0.55% target; suspended
+//   while downside ranges are expanding, because a crash is not
+//   a spring.
 //
-// Meta-rules: a volatility floor (ATR/price > 0.35%) gates the
-// SHORT modules only; a close below the range support voids all
-// dip modules until support is reclaimed; a breakout that closes
-// back inside its base is exited; repeated false breaks suspend
-// both breakout and fade until a retest holds.
+// Cross-cutting rules: the short-horizon modules (fade, NR4,
+// spring) trade only when volatility clears a floor of 0.35%
+// ATR-to-price; a close under the 60-bar low suspends every dip
+// module until the level is reclaimed; a breakout that closes
+// back inside its base is abandoned at once, and two such false
+// breaks suspend the breakout and the fade for 60 bars. When
+// several entries compete, the order is NR4, Grail, Donchian or
+// posture, fade, spring. A held position is never sold just
+// because a better signal appeared elsewhere: the new module
+// adopts it and manages it from there.
 //
-// Arbitration: one position at a time. Priority when flat:
-// breakout > Holy Grail > trend-hold/Donchian > RSI(2) fade > 2B.
-// A higher-priority signal never forces a sale of a held position -
-// it adopts it (management transfers, no churn). Regime changes
-// need 3 confirming bars (hysteresis), except risk-off.
+// The governor: every short-horizon trade is sized from a
+// planned-loss cap (trend family $1.80, breakout $1.60,
+// mean-reversion $1.40, snapback $1.10) divided by its stop
+// distance plus 0.36% for costs and adverse fills, the stop
+// floored at one and a half times ATR; position caps are $300,
+// $250, $225 and $150. Realised losses are charged against
+// per-family budgets ($3.00 / $2.40 / $2.20 / $2.00) that profits
+// do not refill. Two losses in a row in one family cool that
+// family off for 15 bars. Drawdown from peak equity brakes new
+// risk: at 0.8% it halves, at 1.5% it quarters and the short
+// modules pause, at 3.0% the book flattens and stops for the
+// run. The first 90 bars trade at half risk.
 //
-// Governor (balanced profile, user-chosen): per-trade planned-loss
-// caps (trend $1.80, breakout $1.60, mean-reversion $1.40,
-// snapback $1.10) and position caps ($300 / $250 / $225 / $150)
-// size every short-module trade as loss-cap / (stop distance +
-// 0.26% costs + 0.10% adverse fill), stop floored at 1.5x ATR(14).
-// Per-module race loss budgets total $9.60; wins do not replenish
-// them. Drawdown brakes on peak equity: 0.8% -> new risk x0.5;
-// 1.5% -> x0.25 and the short modules pause; 3.0% -> flatten and
-// stop for the run. First 30 bars trade at half risk.
-//
-// Deterministic: a pure function of the bar sequence. No clock, no
-// environment, no randomness.
+// The bot is a pure function of the bars it is fed: no clock,
+// no environment, no randomness, so two runs on the same data
+// place the same orders.
 
 import { runBars } from './vendor/makefun-bars.ts';
 
-const SYMBOL = 'CBBTC';
-const USDC = 1_000_000n;
+const SYM = 'CBBTC';
+const MICRO = 1_000_000n;
+const SLIP_BPS = 200;
+const ROUND_TRIP = 0.0036; // fees + slippage + adverse fill allowance
+const FLOOR_BUY = 5n * MICRO; // the harness floor is $1; $5 keeps dust out
+const STEP = 125; // trend tranche, dollars
 
-const MIN_BUY = 5n * USDC; // harness minimum is $1 here; $5 is dust protection
-const TRANCHE = 125n * USDC;
-const SLIPPAGE_BPS = 200;
-const COST_PCT = 0.0036; // 0.26% round-trip costs + 0.10% adverse fill
+const GOV = {
+  brakeSoft: 0.008,
+  brakeHard: 0.015,
+  brakeStop: 0.03,
+  capTrend: 300,
+  capBreak: 250,
+  capFade: 225,
+  capSnap: 150,
+  lossTrend: 1.8,
+  lossBreak: 1.6,
+  lossFade: 1.4,
+  lossSnap: 1.1,
+  budgetTrend: 3.0,
+  budgetBreak: 2.4,
+  budgetFade: 2.2,
+  budgetSnap: 2.0,
+};
 
-// Governor: balanced brakes and per-module risk numbers.
-const BRAKE1 = 0.008; // DD where new risk halves
-const BRAKE2 = 0.015; // DD where new risk quarters, short modules pause
-const BRAKE3 = 0.03; // DD hard stop: flatten and stop
-const CAP_TREND = 300;
-const CAP_BREAKOUT = 250;
-const CAP_MR = 225;
-const CAP_SNAP = 150;
-const LOSS_TREND = 1.8;
-const LOSS_BREAKOUT = 1.6;
-const LOSS_MR = 1.4;
-const LOSS_SNAP = 1.1;
-const BUDGET_TREND = 3.0;
-const BUDGET_BREAKOUT = 2.4;
-const BUDGET_MR = 2.2;
-const BUDGET_SNAP = 2.0;
+const P = {
+  slowLen: 120, // EMA that defines the trend posture
+  warm: 60, // bars before any entry is considered
+  agg: 5, // 1-minute bars per signal bar
+  adxStrong: 25,
+  adxRange: 20,
+  adxGrail: 30,
+  sigWarm: 45, // signal bars before ADX is believed
+  armLife: 30, // bars a Grail trigger stays live
+  touch: 0.0004,
+  failBand: 0.002,
+  volFloor: 0.0035,
+  exitBand: 0.003, // posture exit band below the slow EMA
+};
 
-// Indicators / modules.
-const EMA_SLOW = 120;
-const WARMUP_MIN = 60;
-const AGG = 5;
-const ADX_MIN_STRONG = 25;
-const ADX_MAX_RANGE = 20;
-const GRAIL_ADX = 30;
-const HISTORY_MIN = 45; // 5m signal bars before ADX is trusted
-const ARM_BARS = 30;
-const TOUCH_TOL = 0.0004;
-const FAIL_TOL = 0.002;
-const VOL_FLOOR = 0.0035; // ATR/price floor for the short modules
+// ---------------- recorded bars and indicators ----------------
+const px: number[] = []; // closes, oldest first
+const hi: number[] = [];
+const lo: number[] = [];
+let slowEma: number | null = null;
+let atrNow = 0;
+let atrAcc = 0;
+let atrN = 0;
+let lastClose = 0;
 
-// ---------- bar history ----------
-const closes: number[] = [];
-const highs: number[] = [];
-const lows: number[] = [];
-let emaSlow: number | null = null;
-let ema20_1m: number | null = null;
-let atr = 0;
-let atrSeed = 0;
-let atrCount = 0;
-let prevC = 0;
-
-function pushBar1m(h: number, l: number, c: number): void {
-  if (closes.length > 0) {
-    const tr = Math.max(h - l, Math.abs(h - prevC), Math.abs(l - prevC));
-    atrCount++;
-    if (atrCount <= 14) {
-      atrSeed += tr;
-      if (atrCount === 14) atr = atrSeed / 14;
+function recordBar(h: number, l: number, c: number): void {
+  if (px.length > 0) {
+    const range = Math.max(h - l, Math.abs(h - lastClose), Math.abs(l - lastClose));
+    atrN += 1;
+    if (atrN <= 14) {
+      atrAcc += range;
+      if (atrN === 14) atrNow = atrAcc / 14;
     } else {
-      atr += (tr - atr) / 14;
+      atrNow += (range - atrNow) / 14;
     }
   }
-  closes.push(c);
-  highs.push(h);
-  lows.push(l);
-  if (closes.length > 400) {
-    closes.shift();
-    highs.shift();
-    lows.shift();
+  px.push(c);
+  hi.push(h);
+  lo.push(l);
+  if (px.length > 400) {
+    px.shift();
+    hi.shift();
+    lo.shift();
   }
-  emaSlow = emaSlow === null ? c : emaSlow + (2 / (EMA_SLOW + 1)) * (c - emaSlow);
-  ema20_1m = ema20_1m === null ? c : ema20_1m + (2 / 21) * (c - ema20_1m);
-  prevC = c;
+  slowEma = slowEma === null ? c : slowEma + (2 / (P.slowLen + 1)) * (c - slowEma);
+  lastClose = c;
 }
 
-function rsi2(): number {
-  const n = closes.length;
+// Two-period RSI over the last two close-to-close changes.
+function rsiFast(): number {
+  const n = px.length;
   if (n < 3) return 50;
-  let gains = 0;
-  let losses = 0;
+  let up = 0;
+  let down = 0;
   for (const i of [n - 2, n - 1]) {
-    const d = closes[i] - closes[i - 1];
-    if (d > 0) gains += d;
-    else losses -= d;
+    const d = px[i] - px[i - 1];
+    if (d > 0) up += d;
+    else down -= d;
   }
-  if (gains + losses === 0) return 50;
-  return (100 * gains) / (gains + losses);
+  return up + down === 0 ? 50 : (100 * up) / (up + down);
 }
 
-function sma(n: number): number {
-  if (closes.length < n) return closes[closes.length - 1] ?? 0;
-  let s = 0;
-  for (let i = closes.length - n; i < closes.length; i++) s += closes[i];
-  return s / n;
+function meanOf(n: number): number {
+  if (px.length < n) return px[px.length - 1] ?? 0;
+  let total = 0;
+  for (let i = px.length - n; i < px.length; i++) total += px[i];
+  return total / n;
 }
 
-function bollingerLower(): number {
-  const m = sma(20);
-  if (closes.length < 20) return m;
-  let v = 0;
-  for (let i = closes.length - 20; i < closes.length; i++) v += (closes[i] - m) ** 2;
-  return m - 2.2 * Math.sqrt(v / 20);
+// Lower Bollinger band: 20-period mean minus 2.2 standard deviations.
+function bandLow(): number {
+  const m = meanOf(20);
+  if (px.length < 20) return m;
+  let sq = 0;
+  for (let i = px.length - 20; i < px.length; i++) sq += (px[i] - m) ** 2;
+  return m - 2.2 * Math.sqrt(sq / 20);
 }
 
-function lowestLow(n: number): number {
+function minLow(n: number): number {
   let m = Infinity;
-  for (let i = Math.max(0, lows.length - n); i < lows.length; i++) m = Math.min(m, lows[i]);
+  for (let i = Math.max(0, lo.length - n); i < lo.length; i++) if (lo[i] < m) m = lo[i];
   return m;
 }
 
-// Falling channel: the last 15 bars made lower highs than the 15 before.
+// A falling channel: both the highs and the lows of the last 15
+// bars sit below those of the 15 before them.
 function fallingChannel(): boolean {
-  if (highs.length < 30) return false;
-  const recent = Math.max(...highs.slice(-15));
-  const prior = Math.max(...highs.slice(-30, -15));
-  const recentLow = Math.min(...lows.slice(-15));
-  const priorLow = Math.min(...lows.slice(-30, -15));
-  return recent < prior && recentLow < priorLow;
+  if (hi.length < 30) return false;
+  const newHigh = Math.max(...hi.slice(-15));
+  const oldHigh = Math.max(...hi.slice(-30, -15));
+  const newLow = Math.min(...lo.slice(-15));
+  const oldLow = Math.min(...lo.slice(-30, -15));
+  return newHigh < oldHigh && newLow < oldLow;
 }
 
-// Downside bars expanding: ranges growing while closes fall (a crash,
-// not a spring) - suspends the 2B module.
-function expandingDownside(): boolean {
-  const n = closes.length;
+// Three straight falling closes on widening ranges: a crash in
+// progress, during which the spring module stands aside.
+function downsideExpanding(): boolean {
+  const n = px.length;
   if (n < 4) return false;
-  const r = (i: number) => highs[i] - lows[i];
+  const span = (i: number) => hi[i] - lo[i];
   return (
-    closes[n - 1] < closes[n - 2] &&
-    closes[n - 2] < closes[n - 3] &&
-    r(n - 1) > r(n - 2) &&
-    r(n - 2) > r(n - 3)
+    px[n - 1] < px[n - 2] &&
+    px[n - 2] < px[n - 3] &&
+    span(n - 1) > span(n - 2) &&
+    span(n - 2) > span(n - 3)
   );
 }
 
-// ---------- 5-minute signal series (Holy Grail / ADX) ----------
-let sigBars = 0;
-let sPrevH = 0;
-let sPrevL = 0;
-let sPrevC = 0;
-let ema5 = 0;
-let smTR = 0;
-let smDMp = 0;
-let smDMm = 0;
-let seedTR = 0;
-let seedDMp = 0;
-let seedDMm = 0;
-let trCount = 0;
-let adx = 0;
-let dxCount = 0;
-let smDX = 0;
-const adxHist: number[] = [];
-let aggH = 0;
-let aggL = 0;
-let aggCount = 0;
+// ---------------- the 5-minute signal series ----------------
+// Wilder-smoothed ADX and a 20-period EMA over aggregated bars.
+// The Grail reads both; nothing else does.
+const sig = {
+  bars: 0,
+  ema: 0,
+  adx: 0,
+  prevH: 0,
+  prevL: 0,
+  prevC: 0,
+  smTr: 0,
+  smUp: 0,
+  smDn: 0,
+  seedTr: 0,
+  seedUp: 0,
+  seedDn: 0,
+  trN: 0,
+  dxAcc: 0,
+  dxN: 0,
+  trail: [] as number[],
+  partH: 0,
+  partL: 0,
+  partN: 0,
 
-function pushBar5m(h: number, l: number, c: number): void {
-  sigBars++;
-  ema5 = sigBars === 1 ? c : ema5 + (2 / 21) * (c - ema5);
-  if (sigBars >= 2) {
-    const tr = Math.max(h - l, Math.abs(h - sPrevC), Math.abs(l - sPrevC));
-    const dmP = h - sPrevH > sPrevL - l && h - sPrevH > 0 ? h - sPrevH : 0;
-    const dmM = sPrevL - l > h - sPrevH && sPrevL - l > 0 ? sPrevL - l : 0;
-    trCount++;
-    if (trCount <= 14) {
-      seedTR += tr;
-      seedDMp += dmP;
-      seedDMm += dmM;
-      if (trCount === 14) {
-        smTR = seedTR / 14;
-        smDMp = seedDMp / 14;
-        smDMm = seedDMm / 14;
-      }
+  feed(h: number, l: number, c: number): void {
+    if (this.partN === 0) {
+      this.partH = h;
+      this.partL = l;
     } else {
-      smTR += (tr - smTR) / 14;
-      smDMp += (dmP - smDMp) / 14;
-      smDMm += (dmM - smDMm) / 14;
+      if (h > this.partH) this.partH = h;
+      if (l < this.partL) this.partL = l;
     }
-    if (trCount >= 14 && smTR > 0) {
-      const diP = (100 * smDMp) / smTR;
-      const diM = (100 * smDMm) / smTR;
-      const dx = diP + diM > 0 ? (100 * Math.abs(diP - diM)) / (diP + diM) : 0;
-      dxCount++;
-      if (dxCount <= 14) {
-        smDX += dx;
-        if (dxCount === 14) adx = smDX / 14;
+    this.partN += 1;
+    if (this.partN < P.agg) return;
+    this.partN = 0;
+    this.push(this.partH, this.partL, c);
+  },
+
+  push(h: number, l: number, c: number): void {
+    this.bars += 1;
+    this.ema = this.bars === 1 ? c : this.ema + (2 / 21) * (c - this.ema);
+    if (this.bars >= 2) {
+      const tr = Math.max(h - l, Math.abs(h - this.prevC), Math.abs(l - this.prevC));
+      const upMove = h - this.prevH;
+      const dnMove = this.prevL - l;
+      const dmUp = upMove > dnMove && upMove > 0 ? upMove : 0;
+      const dmDn = dnMove > upMove && dnMove > 0 ? dnMove : 0;
+      this.trN += 1;
+      if (this.trN <= 14) {
+        this.seedTr += tr;
+        this.seedUp += dmUp;
+        this.seedDn += dmDn;
+        if (this.trN === 14) {
+          this.smTr = this.seedTr / 14;
+          this.smUp = this.seedUp / 14;
+          this.smDn = this.seedDn / 14;
+        }
       } else {
-        adx += (dx - adx) / 14;
+        this.smTr += (tr - this.smTr) / 14;
+        this.smUp += (dmUp - this.smUp) / 14;
+        this.smDn += (dmDn - this.smDn) / 14;
       }
-      if (dxCount >= 14) {
-        adxHist.push(adx);
-        if (adxHist.length > 8) adxHist.shift();
+      if (this.trN >= 14 && this.smTr > 0) {
+        const diUp = (100 * this.smUp) / this.smTr;
+        const diDn = (100 * this.smDn) / this.smTr;
+        const dx =
+          diUp + diDn > 0 ? (100 * Math.abs(diUp - diDn)) / (diUp + diDn) : 0;
+        this.dxN += 1;
+        if (this.dxN <= 14) {
+          this.dxAcc += dx;
+          if (this.dxN === 14) this.adx = this.dxAcc / 14;
+        } else {
+          this.adx += (dx - this.adx) / 14;
+        }
+        if (this.dxN >= 14) {
+          this.trail.push(this.adx);
+          if (this.trail.length > 8) this.trail.shift();
+        }
       }
     }
-  }
-  sPrevH = h;
-  sPrevL = l;
-  sPrevC = c;
+    this.prevH = h;
+    this.prevL = l;
+    this.prevC = c;
+  },
+
+  rising(): boolean {
+    const t = this.trail;
+    return t.length >= 4 && t[t.length - 1] > t[t.length - 4];
+  },
+};
+
+// ---------------- book state ----------------
+type Owner = 'none' | 'grail' | 'posture' | 'donchian' | 'fade' | 'nr4' | 'spring';
+let owner: Owner = 'none';
+let inPrice = 0; // reference close at entry
+let stopAt = 0;
+let aimAt = 0; // target price for the modules that carry one
+let inSeq = 0;
+let basis = 0; // dollars spent building the position
+let trimmed = false; // the Grail's one partial profit-take is spent
+
+// Grail trigger waiting to fire.
+let trigHigh = 0;
+let trigLow = 0;
+let trigSeq = -1;
+
+// NR4 squeeze waiting for its break.
+let sqHigh = 0;
+let sqLow = 0;
+let sqSpan = 0;
+let sqSeq = -1;
+let falseAlarms = 0;
+let shortsOffUntil = -1;
+let supportLost = false;
+
+let postureOn = false;
+let exitedSeq = -1_000_000_000;
+let wasHolding = false;
+let tradedSeq = -1_000_000_000;
+
+// Governor ledgers.
+let peakEq: bigint | null = null;
+let stopped = false;
+let barsSeen = 0;
+let ordersPlaced = 0;
+const FAMILIES = ['trend', 'break', 'fade', 'snap'] as const;
+type Family = (typeof FAMILIES)[number];
+const famSpent: Record<Family, number> = { trend: 0, break: 0, fade: 0, snap: 0 };
+const famStreak: Record<Family, number> = { trend: 0, break: 0, fade: 0, snap: 0 };
+const famCool: Record<Family, number> = { trend: -1, break: -1, fade: -1, snap: -1 };
+
+function familyOf(o: Owner): Family {
+  if (o === 'nr4') return 'break';
+  if (o === 'fade') return 'fade';
+  if (o === 'spring') return 'snap';
+  return 'trend';
 }
 
-function adxRising(): boolean {
-  if (adxHist.length < 4) return false;
-  return adxHist[adxHist.length - 1] > adxHist[adxHist.length - 4];
-}
-
-// ---------- strategy state ----------
-type Module = 'none' | 'grail' | 'trend' | 'donchian' | 'fade' | 'nr4' | 'spring';
-let owner: Module = 'none';
-let entryRef = 0;
-let stopRef = 0;
-let targetRef = 0;
-let entrySeq = 0;
-let posCost = 0; // total quote spent building the held position
-let grailTrimmed = false;
-
-// Grail setup machine.
-let armedHigh = 0;
-let armedLow = 0;
-let armedSeq = -1;
-
-// NR4 setup.
-let nr4High = 0;
-let nr4Low = 0;
-let nr4Range = 0;
-let nr4Seq = -1;
-let falseBreaks = 0;
-let suspendShortUntil = -1; // seq until which fade+nr4 entries are suspended
-let supportSuspended = false;
-
-// Trend posture.
-let trendOn = false;
-let lastExitSeq = -1_000_000_000;
-let hadPosition = false;
-let lastTradeSeq = -1_000_000_000;
-
-// Governor.
-let peakEquity: bigint | null = null;
-let halted = false;
-let totalBars = 0;
-let totalTrades = 0;
-// Consecutive-loss cooldowns per risk bucket (governor: two losses in
-// a bucket pause that bucket's entries for 15 bars).
-const lossStreak: Record<string, number> = { trend: 0, breakout: 0, mr: 0, snap: 0 };
-const coolUntil: Record<string, number> = { trend: -1, breakout: -1, mr: -1, snap: -1 };
-
-function bucketOf(m: Module): string {
-  if (m === 'grail' || m === 'trend' || m === 'donchian') return 'trend';
-  if (m === 'nr4') return 'breakout';
-  if (m === 'fade') return 'mr';
-  return 'snap';
-}
-let spentTrend = 0;
-let spentBreakout = 0;
-let spentMr = 0;
-let spentSnap = 0;
-
-// Regime with 3-bar hysteresis.
+// Market regime, switched only after three agreeing bars so a
+// single noisy bar cannot flip the book's posture.
 let regime: 'strong' | 'slow' | 'range' | 'down' = 'down';
-let desiredStreak = 0;
-let desiredPrev = '';
+let wantPrev = '';
+let wantStreak = 0;
 
-function riskMult(equity: bigint): number {
-  if (peakEquity === null || peakEquity === 0n) return 1;
-  const dd = 1 - Number(equity) / Number(peakEquity);
-  if (dd >= BRAKE3) return 0;
+function riskScale(equity: bigint): number {
+  if (peakEq === null || peakEq === 0n) return 1;
+  const dd = 1 - Number(equity) / Number(peakEq);
+  if (dd >= GOV.brakeStop) return 0;
   let m = 1;
-  if (dd >= BRAKE2) m = 0.25;
-  else if (dd >= BRAKE1) m = 0.5;
-  if (totalBars < 90) m *= 0.5; // first bars at reduced risk
+  if (dd >= GOV.brakeHard) m = 0.25;
+  else if (dd >= GOV.brakeSoft) m = 0.5;
+  if (barsSeen < 90) m *= 0.5;
   return m;
 }
 
-function shortPaused(equity: bigint): boolean {
-  if (peakEquity === null || peakEquity === 0n) return false;
-  return 1 - Number(equity) / Number(peakEquity) >= BRAKE2;
+function shortsPaused(equity: bigint): boolean {
+  if (peakEq === null || peakEq === 0n) return false;
+  return 1 - Number(equity) / Number(peakEq) >= GOV.brakeHard;
 }
 
-// Size a short-module trade from its planned-loss cap. Returns a
-// quote notional in dollars, or 0 when the trade is not worth taking.
-function sizedDollars(
+// Planned-loss sizing for the short-horizon modules: the loss
+// cap divided by the stop distance (floored at 1.5x ATR) plus
+// the round-trip cost allowance, capped, and refused outright
+// once the family's loss budget is spent.
+function sizeFor(
+  fam: Family,
   lossCap: number,
   cap: number,
-  spent: number,
   budget: number,
   entry: number,
   stop: number,
   equity: bigint,
 ): number {
-  if (spent >= budget) return 0;
-  const m = riskMult(equity);
+  if (famSpent[fam] >= budget) return 0;
+  const m = riskScale(equity);
   if (m <= 0) return 0;
-  const stopPct = Math.max(Math.abs(entry - stop) / entry, (1.5 * atr) / entry);
-  const size = Math.min(cap, (lossCap * m) / (stopPct + COST_PCT));
-  return size;
+  const stopPct = Math.max(Math.abs(entry - stop) / entry, (1.5 * atrNow) / entry);
+  return Math.min(cap, (lossCap * m) / (stopPct + ROUND_TRIP));
 }
 
+// ---------------- the bar handler ----------------
 await runBars({
   onBatch(state, batch) {
-    const bar = state.latest.get(SYMBOL);
-    const close = state.close(SYMBOL);
-    if (!bar || close === null) return [];
-    const c = Number(close);
+    const bar = state.latest.get(SYM);
+    const closeNow = state.close(SYM);
+    if (!bar || closeNow === null) return [];
+    const c = Number(closeNow);
     const h = Number(bar.h);
     const l = Number(bar.l);
-    totalBars++;
-    pushBar1m(h, l, c);
-    if (aggCount === 0) {
-      aggH = h;
-      aggL = l;
-    } else {
-      if (h > aggH) aggH = h;
-      if (l < aggL) aggL = l;
-    }
-    aggCount++;
-    if (aggCount >= AGG) {
-      pushBar5m(aggH, aggL, c);
-      aggCount = 0;
-    }
+    barsSeen += 1;
+    recordBar(h, l, c);
+    sig.feed(h, l, c);
 
-    if (peakEquity === null || state.equity > peakEquity) peakEquity = state.equity;
+    if (peakEq === null || state.equity > peakEq) peakEq = state.equity;
     if (state.warmingUp) return [];
 
-    const held = state.positions.get(SYMBOL);
-    const posValue = held ? state.value(SYMBOL, held.qty) : 0n;
+    const held = state.positions.get(SYM);
+    const heldValue = held ? state.value(SYM, held.qty) : 0n;
     const seq = state.seq;
 
     const buy = (dollars: number) => {
-      let notional = BigInt(Math.floor(dollars)) * USDC;
+      let notional = BigInt(Math.floor(dollars)) * MICRO;
       if (notional > state.cash) notional = state.cash;
-      if (notional < MIN_BUY) return null;
-      totalTrades++;
+      if (notional < FLOOR_BUY) return null;
+      ordersPlaced += 1;
       return [
         {
           side: 'buy' as const,
-          symbol: SYMBOL,
+          symbol: SYM,
           notional_quote_units: notional.toString(),
-          max_slippage_bps: SLIPPAGE_BPS,
+          max_slippage_bps: SLIP_BPS,
         },
       ];
     };
-    const sellAll = () => {
-      totalTrades++;
+    const sellEverything = () => {
+      ordersPlaced += 1;
       return [
         {
           side: 'sell' as const,
-          symbol: SYMBOL,
+          symbol: SYM,
           qty: held!.qty.toString(),
-          max_slippage_bps: SLIPPAGE_BPS,
+          max_slippage_bps: SLIP_BPS,
         },
       ];
     };
-    const sellPart = (frac: number) => {
-      // Partial sells are legal at any size in this race (the
-      // harness minimum notional is $1); only a dust remainder is
-      // not worth a separate order.
-      const partValue = (posValue * BigInt(Math.round(frac * 1000))) / 1000n;
-      if (partValue < 1n * USDC) return null;
-      totalTrades++;
-      posCost -= posCost * frac; // cost basis follows the held remainder
+    const sellFraction = (frac: number) => {
+      const part = (heldValue * BigInt(Math.round(frac * 1000))) / 1000n;
+      if (part < MICRO) return null; // under the $1 harness floor
+      ordersPlaced += 1;
+      basis -= basis * frac; // the remainder keeps its share of the cost
       const qty = (held!.qty * BigInt(Math.round(frac * 1000))) / 1000n;
       return [
         {
           side: 'sell' as const,
-          symbol: SYMBOL,
+          symbol: SYM,
           qty: (qty > 0n ? qty : held!.qty).toString(),
-          max_slippage_bps: SLIPPAGE_BPS,
+          max_slippage_bps: SLIP_BPS,
         },
       ];
     };
 
-    // Account a closed position's loss against its module budget.
+    // Close the books on a finished position: charge a losing
+    // exit to its family's budget and start its cooldown after
+    // two losses in a row; a winning exit clears the streak.
     const settle = (exitPrice: number) => {
-      if (entryRef > 0 && posCost > 0) {
-        const bucket = bucketOf(owner);
-        if (exitPrice < entryRef) {
-          const loss = ((entryRef - exitPrice) / entryRef) * posCost;
-          if (bucket === 'trend') spentTrend += loss;
-          else if (bucket === 'breakout') spentBreakout += loss;
-          else if (bucket === 'mr') spentMr += loss;
-          else spentSnap += loss;
-          lossStreak[bucket]++;
-          if (lossStreak[bucket] >= 2) coolUntil[bucket] = seq + 15;
+      if (inPrice > 0 && basis > 0) {
+        const fam = familyOf(owner);
+        if (exitPrice < inPrice) {
+          famSpent[fam] += ((inPrice - exitPrice) / inPrice) * basis;
+          famStreak[fam] += 1;
+          if (famStreak[fam] >= 2) famCool[fam] = seq + 15;
         } else {
-          lossStreak[bucket] = 0;
+          famStreak[fam] = 0;
         }
       }
       owner = 'none';
-      entryRef = 0;
-      stopRef = 0;
-      targetRef = 0;
-      posCost = 0;
-      grailTrimmed = false;
+      inPrice = 0;
+      stopAt = 0;
+      aimAt = 0;
+      basis = 0;
+      trimmed = false;
     };
 
-    // Governor hard stop: flatten and stop for the run.
-    if (peakEquity !== null && peakEquity > 0n) {
-      const dd = 1 - Number(state.equity) / Number(peakEquity);
-      if (dd >= BRAKE3) halted = true;
+    // The governor's hard brake outranks every module.
+    if (peakEq !== null && peakEq > 0n) {
+      if (1 - Number(state.equity) / Number(peakEq) >= GOV.brakeStop) stopped = true;
     }
-    if (halted) {
+    if (stopped) {
       if (held) {
-        const o = sellAll();
+        const order = sellEverything();
         settle(c);
-        return o;
+        return order;
       }
       return [];
     }
 
-    if (held) hadPosition = true;
-    else if (hadPosition) {
-      hadPosition = false;
-      lastExitSeq = seq;
-      if (owner !== 'none') settle(c); // position vanished (end flatten etc.)
+    if (held) wasHolding = true;
+    else if (wasHolding) {
+      wasHolding = false;
+      exitedSeq = seq;
+      if (owner !== 'none') settle(c); // the harness flattened us at the end
     }
 
-    // ---- regime classification with hysteresis ----
-    const aboveSlow = emaSlow !== null && c > emaSlow;
-    let desired: string;
-    if (aboveSlow) desired = adx >= ADX_MIN_STRONG ? 'strong' : 'slow';
-    else desired = adx < ADX_MAX_RANGE && !fallingChannel() ? 'range' : 'down';
-    if (desired === desiredPrev) desiredStreak++;
+    // Regime, with the three-bar confirmation.
+    const aboveSlow = slowEma !== null && c > slowEma;
+    let want: string;
+    if (aboveSlow) want = sig.adx >= P.adxStrong ? 'strong' : 'slow';
+    else want = sig.adx < P.adxRange && !fallingChannel() ? 'range' : 'down';
+    if (want === wantPrev) wantStreak += 1;
     else {
-      desiredPrev = desired;
-      desiredStreak = 1;
+      wantPrev = want;
+      wantStreak = 1;
     }
-    if (desiredStreak >= 3 && desired !== regime) regime = desired as typeof regime;
+    if (wantStreak >= 3 && want !== regime) regime = want as typeof regime;
 
-    // Trend posture flag (EMA hysteresis).
-    if (!trendOn) {
-      trendOn = closes.length >= WARMUP_MIN && aboveSlow;
-    } else if (emaSlow !== null && c < emaSlow * (1 - 0.003)) {
-      trendOn = false;
+    // The posture's own gate, with its exit band.
+    if (!postureOn) {
+      postureOn = px.length >= P.warm && aboveSlow;
+    } else if (slowEma !== null && c < slowEma * (1 - P.exitBand)) {
+      postureOn = false;
     }
 
-    // Support suspension for dip modules: a close below the 60-bar
-    // low voids fades/breakouts until a close reclaims it.
-    const support = lowestLow(60);
-    if (!supportSuspended && closes.length >= 60 && c < support) supportSuspended = true;
-    if (supportSuspended && c > support) supportSuspended = false;
+    // Losing the 60-bar low suspends the dip modules until a
+    // close takes the level back.
+    const floor60 = minLow(60);
+    if (!supportLost && px.length >= 60 && c < floor60) supportLost = true;
+    if (supportLost && c > floor60) supportLost = false;
 
-    const volOk = atr > 0 && c > 0 && atr / c > VOL_FLOOR;
-    const shortsOff =
-      shortPaused(state.equity) || supportSuspended || seq < suspendShortUntil;
+    const volClears = atrNow > 0 && c > 0 && atrNow / c > P.volFloor;
+    const shortsOff = shortsPaused(state.equity) || supportLost || seq < shortsOffUntil;
 
-    // ============================ HOLDING ============================
+    // ==================== holding a position ====================
     if (held && owner !== 'none') {
-      // ---- short modules manage their own trade ----
       if (owner === 'fade') {
-        if (l < stopRef || adx > ADX_MIN_STRONG || seq - entrySeq >= 12) {
-          const o = sellAll();
+        // Out on the stop, on the trend waking up, on time, or
+        // when the snap-back to the mean has happened.
+        if (l < stopAt || sig.adx > P.adxStrong || seq - inSeq >= 12) {
+          const order = sellEverything();
           settle(c);
-          return o;
+          return order;
         }
-        if (c > sma(10) || rsi2() > 70) {
-          const o = sellAll();
+        if (c > meanOf(10) || rsiFast() > 70) {
+          const order = sellEverything();
           settle(c);
-          return o;
+          return order;
         }
         return [];
       }
       if (owner === 'spring') {
-        if (l < stopRef || (targetRef > 0 && h >= targetRef) || seq - entrySeq >= 6) {
-          const o = sellAll();
+        if (l < stopAt || (aimAt > 0 && h >= aimAt) || seq - inSeq >= 6) {
+          const order = sellEverything();
           settle(c);
-          return o;
+          return order;
         }
         return [];
       }
       if (owner === 'nr4') {
-        if (l < stopRef || (targetRef > 0 && h >= targetRef) || seq - entrySeq >= 6) {
-          const o = sellAll();
+        if (l < stopAt || (aimAt > 0 && h >= aimAt) || seq - inSeq >= 6) {
+          const order = sellEverything();
           settle(c);
-          return o;
+          return order;
         }
-        // Failed breakout: closed back inside the base - out.
-        if (c < nr4High) {
-          falseBreaks++;
-          if (falseBreaks >= 2) suspendShortUntil = seq + 60;
-          const o = sellAll();
+        if (c < sqHigh) {
+          // Closed back inside the base: a false break.
+          falseAlarms += 1;
+          if (falseAlarms >= 2) shortsOffUntil = seq + 60;
+          const order = sellEverything();
           settle(c);
-          return o;
+          return order;
         }
         return [];
       }
-      // ---- trend-family modules ----
       if (owner === 'grail') {
-        if (stopRef > 0 && l < stopRef) {
-          const o = sellAll();
+        if (stopAt > 0 && l < stopAt) {
+          const order = sellEverything();
           settle(c);
-          return o;
+          return order;
         }
-        if (c < ema5 * (1 - FAIL_TOL)) {
-          const o = sellAll();
+        if (c < sig.ema * (1 - P.failBand)) {
+          const order = sellEverything();
           settle(c);
-          return o;
+          return order;
         }
+        // One partial profit-take at one and a half times the
+        // initial risk, when the position is big enough to split.
         if (
-          !grailTrimmed &&
-          entryRef > stopRef &&
-          c >= entryRef + 1.5 * (entryRef - stopRef) &&
-          posValue > 2n * TRANCHE
+          !trimmed &&
+          inPrice > stopAt &&
+          c >= inPrice + 1.5 * (inPrice - stopAt) &&
+          heldValue > 2n * BigInt(STEP) * MICRO
         ) {
-          const o = sellPart(0.4);
-          if (o) {
-            grailTrimmed = true;
-            return o;
+          const order = sellFraction(0.4);
+          if (order) {
+            trimmed = true;
+            return order;
           }
         }
         return [];
       }
       if (owner === 'donchian') {
-        if ((stopRef > 0 && l < stopRef) || !trendOn) {
-          const o = sellAll();
+        if ((stopAt > 0 && l < stopAt) || !postureOn) {
+          const order = sellEverything();
           settle(c);
-          lastTradeSeq = seq;
-          return o;
+          tradedSeq = seq;
+          return order;
         }
-        // Adoption: a Grail trigger while holding transfers management.
-        if (armedHigh > 0 && h > armedHigh) {
+        if (trigHigh > 0 && h > trigHigh) {
+          // A Grail trigger adopts the position where it stands.
           owner = 'grail';
-          stopRef = armedLow;
-          armedHigh = 0;
-          grailTrimmed = false;
+          stopAt = trigLow;
+          trigHigh = 0;
+          trimmed = false;
         }
         return [];
       }
-      // owner === 'trend': the trend-hold posture.
-      if (!trendOn) {
-        const o = sellPart(0.8) ?? sellAll(); // trim 80%, keep a runner
+      // owner === 'posture'
+      if (!postureOn) {
+        const order = sellFraction(0.8) ?? sellEverything();
         settle(c);
-        lastTradeSeq = seq;
-        return o;
+        tradedSeq = seq;
+        return order;
       }
-      // Adoption by the Grail on a trigger (no churn trade).
-      if (armedHigh > 0 && h > armedHigh) {
+      if (trigHigh > 0 && h > trigHigh) {
         owner = 'grail';
-        stopRef = armedLow;
-        armedHigh = 0;
-        grailTrimmed = false;
+        stopAt = trigLow;
+        trigHigh = 0;
+        trimmed = false;
         return [];
       }
-      // Build toward the trend cap in tranches.
-      {
-        const capRoom =
-          (BigInt(state.hello.caps.max_weight_bps) * state.equity) / 10_000n;
-        const room =
-          Math.min(Number(capRoom) / 1e6, CAP_TREND) - Number(posValue) / 1e6;
-        if (room >= 105 && seq - lastExitSeq >= 5) {
-          const o = buy(Math.min(125, room));
-          if (o) {
-            posCost += Math.min(125, room) * 1e6;
-            lastTradeSeq = seq;
-            return o;
-          }
+      // Build toward the cap a tranche at a time.
+      const weightRoom =
+        (BigInt(state.hello.caps.max_weight_bps) * state.equity) / 10_000n;
+      const room =
+        Math.min(Number(weightRoom) / 1e6, GOV.capTrend) - Number(heldValue) / 1e6;
+      if (room >= 105 && seq - exitedSeq >= 5) {
+        const order = buy(Math.min(STEP, room));
+        if (order) {
+          basis += Math.min(STEP, room) * 1e6;
+          tradedSeq = seq;
+          return order;
         }
       }
       return [];
     }
 
-    // Held but unowned (should not happen): adopt as trend if posture on.
+    // A position we do not recognise (should not happen): adopt
+    // it into the posture and manage it from here.
     if (held && owner === 'none') {
-      owner = 'trend';
-      entryRef = c;
-      posCost = Number(posValue) / 1e6;
+      owner = 'posture';
+      inPrice = c;
+      basis = Number(heldValue) / 1e6;
       return [];
     }
 
-    // ============================ FLAT ============================
-    if (closes.length < WARMUP_MIN) return [];
+    // ==================== flat: entries ====================
+    if (px.length < P.warm) return [];
 
-    // Grail setup maintenance (flat only): expire / fail.
-    if (armedHigh > 0 && (seq - armedSeq > ARM_BARS || c < ema5 * (1 - FAIL_TOL))) {
-      armedHigh = 0;
+    // A waiting Grail trigger dies of old age or of its premise
+    // failing (price back under the signal EMA's fail band).
+    if (trigHigh > 0 && (seq - trigSeq > P.armLife || c < sig.ema * (1 - P.failBand))) {
+      trigHigh = 0;
     }
-    // Grail trigger - highest-priority entry after breakouts.
-    if (armedHigh > 0 && h > armedHigh && regime === 'strong' && seq > coolUntil.trend) {
-      const size = sizedDollars(LOSS_TREND, CAP_TREND, spentTrend, BUDGET_TREND, c, armedLow, state.equity);
+    if (trigHigh > 0 && h > trigHigh && regime === 'strong' && seq > famCool.trend) {
+      const size = sizeFor('trend', GOV.lossTrend, GOV.capTrend, GOV.budgetTrend, c, trigLow, state.equity);
       if (size >= 105) {
-        const o = buy(size);
-        if (o) {
+        const order = buy(size);
+        if (order) {
           owner = 'grail';
-          entryRef = c;
-          stopRef = armedLow;
-          entrySeq = seq;
-          posCost = size * 1e6;
-          armedHigh = 0;
-          lastTradeSeq = seq;
-          return o;
+          inPrice = c;
+          stopAt = trigLow;
+          inSeq = seq;
+          basis = size * 1e6;
+          trigHigh = 0;
+          tradedSeq = seq;
+          return order;
         }
       }
-      armedHigh = 0;
+      trigHigh = 0;
     }
-    // Arm a new Grail setup.
+    // Arm the next Grail trigger: strong, rising ADX and a bar
+    // that touched the signal EMA and held it.
     if (
-      armedHigh === 0 &&
-      sigBars >= HISTORY_MIN &&
-      adx > GRAIL_ADX &&
-      adxRising() &&
-      l <= ema5 * (1 + TOUCH_TOL) &&
-      c >= ema5 * (1 - FAIL_TOL)
+      trigHigh === 0 &&
+      sig.bars >= P.sigWarm &&
+      sig.adx > P.adxGrail &&
+      sig.rising() &&
+      l <= sig.ema * (1 + P.touch) &&
+      c >= sig.ema * (1 - P.failBand)
     ) {
-      armedHigh = h;
-      armedLow = l;
-      armedSeq = seq;
+      trigHigh = h;
+      trigLow = l;
+      trigSeq = seq;
     }
 
-    // NR4 breakout: entry on a break of the squeeze bar's high.
-    if (nr4High > 0 && seq - nr4Seq <= 3 && h > nr4High && !shortsOff && volOk && seq > coolUntil.breakout) {
-      const stop = nr4Low;
-      const size = sizedDollars(LOSS_BREAKOUT, CAP_BREAKOUT, spentBreakout, BUDGET_BREAKOUT, c, stop, state.equity);
+    // The NR4 break, live for three bars after the squeeze bar.
+    if (
+      sqHigh > 0 &&
+      seq - sqSeq <= 3 &&
+      h > sqHigh &&
+      !shortsOff &&
+      volClears &&
+      seq > famCool.break
+    ) {
+      const size = sizeFor('break', GOV.lossBreak, GOV.capBreak, GOV.budgetBreak, c, sqLow, state.equity);
       if (size >= 105) {
-        const o = buy(size);
-        if (o) {
+        const order = buy(size);
+        if (order) {
           owner = 'nr4';
-          entryRef = c;
-          stopRef = stop;
-          targetRef = c + Math.max(2.5 * nr4Range, c * 0.0045);
-          entrySeq = seq;
-          posCost = size * 1e6;
-          lastTradeSeq = seq;
-          return o;
+          inPrice = c;
+          stopAt = sqLow;
+          aimAt = c + Math.max(2.5 * sqSpan, c * 0.0045);
+          inSeq = seq;
+          basis = size * 1e6;
+          tradedSeq = seq;
+          return order;
         }
       }
     }
-    // Detect a fresh NR4 squeeze (narrowest of 4, compressed vs 20).
-    if (closes.length >= 24) {
-      const n = closes.length;
-      const ranges = [0, 1, 2, 3].map((i) => highs[n - 1 - i] - lows[n - 1 - i]);
-      let avg = 0;
-      for (let i = 4; i < 24; i++) avg += highs[n - 1 - i] - lows[n - 1 - i];
-      avg /= 20;
-      if (ranges[0] <= Math.min(...ranges) && avg > 0 && ranges[0] < 0.6 * avg) {
-        nr4High = highs[n - 1];
-        nr4Low = lows[n - 1];
-        nr4Range = ranges[0];
-        nr4Seq = seq;
+    // Spot a fresh squeeze: the narrowest of the last four bars,
+    // under 60% of the twenty-bar average range.
+    if (px.length >= 24) {
+      const n = px.length;
+      const spans = [0, 1, 2, 3].map((i) => hi[n - 1 - i] - lo[n - 1 - i]);
+      let avgSpan = 0;
+      for (let i = 4; i < 24; i++) avgSpan += hi[n - 1 - i] - lo[n - 1 - i];
+      avgSpan /= 20;
+      if (spans[0] <= Math.min(...spans) && avgSpan > 0 && spans[0] < 0.6 * avgSpan) {
+        sqHigh = hi[n - 1];
+        sqLow = lo[n - 1];
+        sqSpan = spans[0];
+        sqSeq = seq;
       }
     }
 
-    // Donchian entry: orderly advance with no pullback.
-    if ((regime === 'slow' || regime === 'strong') && trendOn && closes.length >= 21 && seq > coolUntil.trend) {
-      const priorHigh = Math.max(...highs.slice(-21, -1));
-      if (c > priorHigh && seq - lastExitSeq >= 5) {
-        const stop = Math.min(lowestLow(10), c - 2 * atr);
-        const size = sizedDollars(LOSS_TREND, CAP_TREND, spentTrend, BUDGET_TREND, c, stop, state.equity);
+    // The Donchian advance: a close through the prior twenty
+    // bars' high while the posture regime holds.
+    if (
+      (regime === 'slow' || regime === 'strong') &&
+      postureOn &&
+      px.length >= 21 &&
+      seq > famCool.trend
+    ) {
+      const priorHigh = Math.max(...hi.slice(-21, -1));
+      if (c > priorHigh && seq - exitedSeq >= 5) {
+        const stop = Math.min(minLow(10), c - 2 * atrNow);
+        const size = sizeFor('trend', GOV.lossTrend, GOV.capTrend, GOV.budgetTrend, c, stop, state.equity);
         if (size >= 105) {
-          const o = buy(size);
-          if (o) {
+          const order = buy(size);
+          if (order) {
             owner = 'donchian';
-            entryRef = c;
-            stopRef = stop;
-            entrySeq = seq;
-            posCost = size * 1e6;
-            lastTradeSeq = seq;
-            return o;
+            inPrice = c;
+            stopAt = stop;
+            inSeq = seq;
+            basis = size * 1e6;
+            tradedSeq = seq;
+            return order;
           }
         }
       }
     }
 
-    // Trend-hold entry (the posture opening; the posture runs on
-    // its own EMA gate - the regime gate applies to the Donchian
-    // and Grail entries, not to the posture itself).
-    if (trendOn && seq - lastExitSeq >= 5 && seq > coolUntil.trend) {
-      const o = buy(125);
-      if (o) {
-        owner = 'trend';
-        entryRef = c;
-        entrySeq = seq;
-        posCost = 125 * 1e6;
-        lastTradeSeq = seq;
-        return o;
+    // Open the posture itself with its first tranche. (The
+    // posture answers to its own EMA gate; the regime gate above
+    // binds the Donchian and the Grail, not the posture.)
+    if (postureOn && seq - exitedSeq >= 5 && seq > famCool.trend) {
+      const order = buy(STEP);
+      if (order) {
+        owner = 'posture';
+        inPrice = c;
+        inSeq = seq;
+        basis = STEP * 1e6;
+        tradedSeq = seq;
+        return order;
       }
     }
 
-    // Connors RSI(2) fade. Expectancy gate: the mean-reversion room
-    // to SMA10 must clear twice the round-trip cost before entering.
+    // The Connors fade, with its expectancy gate: the room back
+    // to the ten-period mean must exceed twice the round trip.
     if (
       regime === 'range' &&
       !shortsOff &&
-      volOk &&
+      volClears &&
       !fallingChannel() &&
-      seq > coolUntil.mr &&
-      rsi2() < 10 &&
-      c < bollingerLower() &&
-      (sma(10) - c) / c > 0.004
+      seq > famCool.fade &&
+      rsiFast() < 10 &&
+      c < bandLow() &&
+      (meanOf(10) - c) / c > 0.004
     ) {
-      const stop = c - 1.5 * atr;
-      const size = sizedDollars(LOSS_MR, CAP_MR, spentMr, BUDGET_MR, c, stop, state.equity);
+      const stop = c - 1.5 * atrNow;
+      const size = sizeFor('fade', GOV.lossFade, GOV.capFade, GOV.budgetFade, c, stop, state.equity);
       if (size >= 105) {
-        const o = buy(size);
-        if (o) {
+        const order = buy(size);
+        if (order) {
           owner = 'fade';
-          entryRef = c;
-          stopRef = stop;
-          entrySeq = seq;
-          posCost = size * 1e6;
-          lastTradeSeq = seq;
-          return o;
+          inPrice = c;
+          stopAt = stop;
+          inSeq = seq;
+          basis = size * 1e6;
+          tradedSeq = seq;
+          return order;
         }
       }
     }
 
-    // Sperandeo 2B spring (downtrend only, small, and never into
-    // expanding downside bars).
+    // The Sperandeo spring: this bar swept the prior thirty
+    // bars' low on a wide range and a long lower wick, and
+    // closed back above that low.
     if (
       regime === 'down' &&
       !shortsOff &&
-      volOk &&
-      !expandingDownside() &&
-      seq > coolUntil.snap &&
-      closes.length >= 31
+      volClears &&
+      !downsideExpanding() &&
+      seq > famCool.snap &&
+      px.length >= 31
     ) {
-      const n = closes.length;
-      const priorLow = Math.min(...lows.slice(-31, -1));
-      const range = h - l;
-      const lowerWick = Math.min(Number(bar.o), c) - l;
+      const priorLow = Math.min(...lo.slice(-31, -1));
+      const span = h - l;
+      const wick = Math.min(Number(bar.o), c) - l;
       if (
         l < priorLow &&
-        atr > 0 &&
-        range > 2.2 * atr &&
-        range > 0 &&
-        lowerWick > 0.5 * range &&
+        atrNow > 0 &&
+        span > 2.2 * atrNow &&
+        span > 0 &&
+        wick > 0.5 * span &&
         c > priorLow
       ) {
-        const size = sizedDollars(LOSS_SNAP, CAP_SNAP, spentSnap, BUDGET_SNAP, c, l, state.equity);
+        const size = sizeFor('snap', GOV.lossSnap, GOV.capSnap, GOV.budgetSnap, c, l, state.equity);
         if (size >= 105) {
-          const o = buy(size);
-          if (o) {
+          const order = buy(size);
+          if (order) {
             owner = 'spring';
-            entryRef = c;
-            stopRef = l;
-            targetRef = c * 1.0055;
-            entrySeq = seq;
-            posCost = size * 1e6;
-            lastTradeSeq = seq;
-            return o;
+            inPrice = c;
+            stopAt = l;
+            aimAt = c * 1.0055;
+            inSeq = seq;
+            basis = size * 1e6;
+            tradedSeq = seq;
+            return order;
           }
         }
       }
